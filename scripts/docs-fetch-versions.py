@@ -42,12 +42,17 @@ FERN_DIR = REPO_ROOT / "fern"
 VERSIONS_DIR = FERN_DIR / "versions"
 GITHUB_REPO_URL = "https://github.com/dsx-ai-factory/fleet-intelligence-agent"
 
-# Inline link or image: [text](target) or [text](target "title"). The text may
-# contain one level of nested brackets (e.g. [`a[0]`](x)).
+# Inline link or image: [text](target) with an optional "title", 'title', or
+# (title). The text may contain one level of nested brackets (e.g. [`a[0]`](x)).
 INLINE_LINK_RE = re.compile(
     r'(?P<bang>!?)\[(?P<text>(?:[^\[\]]|\[[^\[\]]*\])*)\]'
-    r'\((?P<target>[^)\s]+)(?P<title>\s+"[^"]*")?\)'
+    r'''\((?P<target>[^)\s]+)(?P<title>\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\)'''
 )
+# Inline code span: a backtick run closed by the next run of the same length.
+CODE_SPAN_RE = re.compile(r"(?<!`)(?P<ticks>`+)(?!`).*?(?<!`)(?P=ticks)(?!`)")
+# Code fence line: 3+ backticks or tildes. Indentation is not limited to 3
+# spaces because fences inside list items are indented further.
+FENCE_RE = re.compile(r"^\s*(?P<marker>`{3,}|~{3,})(?P<rest>.*)$")
 # Reference-style link definition: [label]: target. Footnotes ([^x]:) excluded.
 REFERENCE_DEF_RE = re.compile(r'^(?P<lead> {0,3}\[[^\]^][^\]]*\]:\s*)(?P<target>\S+)')
 URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
@@ -167,8 +172,37 @@ def rewrite_links(line: str, source_path: str, staged_pages: dict[str, str], tag
         return m.group("lead") + rewrite_link_target(m.group("target"), source_path, staged_pages, tag)
 
     line = REFERENCE_DEF_RE.sub(reference, line)
-    code_spans = [m.span() for m in re.finditer(r"`[^`]*`", line)]
+    code_spans = [m.span() for m in CODE_SPAN_RE.finditer(line)]
     return INLINE_LINK_RE.sub(inline, line)
+
+
+def mark_fenced_code(content: str) -> list[tuple[str, bool]]:
+    """
+    Split markdown into lines, each paired with whether it belongs to a fenced
+    code block (fence lines included). A fence closes only on the same marker
+    character, at least as long as the opening run, with nothing after it.
+    """
+    result = []
+    open_fence: str | None = None
+    for line in content.split("\n"):
+        m = FENCE_RE.match(line)
+        if open_fence is not None:
+            result.append((line, True))
+            if (
+                m
+                and m.group("marker")[0] == open_fence[0]
+                and len(m.group("marker")) >= len(open_fence)
+                and not m.group("rest").strip()
+            ):
+                open_fence = None
+        elif m and not (m.group("marker")[0] == "`" and "`" in m.group("rest")):
+            # A backtick fence's info string cannot contain backticks;
+            # ```x``` on one line is inline code, not a fence.
+            open_fence = m.group("marker")
+            result.append((line, True))
+        else:
+            result.append((line, False))
+    return result
 
 
 def fix_mdx(content: str, source_path: str, staged_pages: dict[str, str], tag: str) -> str:
@@ -177,12 +211,8 @@ def fix_mdx(content: str, source_path: str, staged_pages: dict[str, str], tag: s
     code blocks: apply MDX safety fixes and rewrite relative links (see
     rewrite_link_target).
     """
-    lines = content.split("\n")
-    in_code_block = False
     result = []
-    for line in lines:
-        if re.match(r"^\s*```", line):
-            in_code_block = not in_code_block
+    for line, in_code_block in mark_fenced_code(content):
         if not in_code_block:
             # <https://...> autolinks → [url](url)
             line = re.sub(

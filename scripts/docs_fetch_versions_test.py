@@ -140,14 +140,40 @@ class LinkRewriteTest(unittest.TestCase):
                 self.assertEqual(fix(f"[x]({target})", "README.md"), f"[x]({target})")
 
     def test_leaves_code_unchanged(self) -> None:
-        content = "Use `[x](docs/usage.md)` here.\n```\n[x](docs/usage.md)\n```\n"
-        self.assertEqual(fix(content, "README.md"), content)
+        cases = {
+            "inline code": "Use `[x](docs/usage.md)` here.",
+            "double-backtick inline code": "Use ``[x](docs/usage.md)`` or `` `[x](docs/usage.md)` ``.",
+            "backtick fence": "```\n[x](docs/usage.md)\n```\n",
+            "tilde fence": "~~~md\n[x](docs/usage.md)\n~~~\n",
+            "shorter run inside longer fence": "````\n```\n[x](docs/usage.md)\n```\n````\n",
+            "closing marker with info string": "```\n```md\n[x](docs/usage.md)\n```\n",
+            "other marker inside fence": "~~~\n```\n[x](docs/usage.md)\n~~~\n",
+        }
+        for name, content in cases.items():
+            with self.subTest(name):
+                self.assertEqual(fix(content, "README.md"), content)
+
+    def test_rewrites_links_after_code(self) -> None:
+        cases = [
+            ("``a`b`` [x](docs/usage.md)", "``a`b`` [x](usage.md)"),
+            ("~~~\ncode\n~~~\n[x](docs/usage.md)", "~~~\ncode\n~~~\n[x](usage.md)"),
+            ("````\n```\n````\n[x](docs/usage.md)", "````\n```\n````\n[x](usage.md)"),
+            ("```x``` [x](docs/usage.md)", "```x``` [x](usage.md)"),
+        ]
+        for content, expected in cases:
+            with self.subTest(content=content):
+                self.assertEqual(fix(content, "README.md"), expected)
 
     def test_preserves_link_text_and_title(self) -> None:
         self.assertEqual(
             fix('[`a[0]` docs](docs/usage.md "Usage")', "README.md"),
             '[`a[0]` docs](usage.md "Usage")',
         )
+
+    def test_rewrites_links_with_any_title_form(self) -> None:
+        for title in ['"Usage"', "'Usage'", "(Usage)"]:
+            with self.subTest(title=title):
+                self.assertEqual(fix(f"[x](docs/usage.md {title})", "README.md"), f"[x](usage.md {title})")
 
     def test_points_relative_images_at_raw_files(self) -> None:
         self.assertEqual(
@@ -188,13 +214,16 @@ class StagedHeadDocsTest(unittest.TestCase):
             content_dir = Path(temp_dir, "head-content")
             self.assertIn("overview.md", files)
             for filename in files:
-                in_code_block = False
-                for lineno, line in enumerate((content_dir / filename).read_text().split("\n"), 1):
-                    if line.lstrip().startswith("```"):
-                        in_code_block = not in_code_block
+                lines = docs_fetch_versions.mark_fenced_code((content_dir / filename).read_text())
+                for lineno, (line, in_code_block) in enumerate(lines, 1):
                     if in_code_block:
                         continue
-                    targets = [m.group("target") for m in docs_fetch_versions.INLINE_LINK_RE.finditer(line)]
+                    code_spans = [m.span() for m in docs_fetch_versions.CODE_SPAN_RE.finditer(line)]
+                    targets = [
+                        m.group("target")
+                        for m in docs_fetch_versions.INLINE_LINK_RE.finditer(line)
+                        if not any(start < m.start() < end for start, end in code_spans)
+                    ]
                     targets += [m.group("target") for m in docs_fetch_versions.REFERENCE_DEF_RE.finditer(line)]
                     for target in targets:
                         if target.startswith(("#", "/")) or docs_fetch_versions.URL_SCHEME_RE.match(target):
