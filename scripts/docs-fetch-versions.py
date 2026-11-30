@@ -42,8 +42,9 @@ FERN_DIR = REPO_ROOT / "fern"
 VERSIONS_DIR = FERN_DIR / "versions"
 GITHUB_REPO_URL = "https://github.com/dsx-ai-factory/fleet-intelligence-agent"
 
-# Link target: <angle-wrapped> (may contain spaces) or bare.
-_TARGET = r"(?P<target><[^<>\n]*>|[^)\s<][^)\s]*)"
+# Link target: <angle-wrapped> (may contain spaces) or bare. A bare target may
+# contain balanced parentheses, one level deep (e.g. images/flow(v2).png).
+_TARGET = r"(?P<target><[^<>\n]*>|(?:[^()\s<]|\([^()\s]*\))(?:[^()\s]|\([^()\s]*\))*)"
 # Link or image text; may contain one level of nested brackets (e.g. [`a[0]`](x)).
 _TEXT = r"(?P<text>(?:[^\[\]]|\[[^\[\]]*\])*)"
 # Inline link or image: [text](target) with an optional "title", 'title', or
@@ -177,6 +178,12 @@ def normalize_label(label: str) -> str:
     return " ".join(label.split()).casefold()
 
 
+def is_escaped(text: str, pos: int) -> bool:
+    """Return whether the character at `pos` follows an odd number of backslashes."""
+    backslashes = len(text[:pos]) - len(text[:pos].rstrip("\\"))
+    return backslashes % 2 == 1
+
+
 def rewrite_links(
     line: str,
     source_path: str,
@@ -192,7 +199,11 @@ def rewrite_links(
 
     def image_ref(m: re.Match[str]) -> str:
         label = normalize_label(m.group("label") or m.group("text"))
-        if label not in ref_defs or any(start < m.start() < end for start, end in code_spans):
+        if (
+            label not in ref_defs
+            or is_escaped(m.string, m.start())  # \![x] is "!" and a link
+            or any(start < m.start() < end for start, end in code_spans)
+        ):
             return m.group(0)
         target, title = ref_defs[label]
         return f'![{m.group("text")}]({target}{title})'
@@ -200,8 +211,13 @@ def rewrite_links(
     def inline(m: re.Match[str]) -> str:
         if any(start < m.start() < end for start, end in code_spans):
             return m.group(0)  # link syntax shown inside `code`
+        is_image = bool(m.group("bang"))
+        if is_escaped(m.string, m.start()):
+            if not is_image:
+                return m.group(0)  # \[x](y) is literal text, not a link
+            is_image = False  # \![x](y) is "!" and a link
         new_target = rewrite_link_target(
-            m.group("target"), source_path, staged_pages, tag, is_image=bool(m.group("bang"))
+            m.group("target"), source_path, staged_pages, tag, is_image=is_image
         )
         # The text may hold an image, e.g. a badge: [![CI](docs/ci.svg)](docs/ci.md)
         new_text = rewrite_links(m.group("text"), source_path, staged_pages, tag, ref_defs)

@@ -192,6 +192,39 @@ class LinkRewriteTest(unittest.TestCase):
             f"![diagram]({RAW}/docs/images/flow.png)",
         )
 
+    def test_respects_escaped_link_syntax(self) -> None:
+        cases = [
+            ("\\![x](docs/usage.md)", "\\![x](usage.md)"),
+            ("\\[x](docs/usage.md)", "\\[x](docs/usage.md)"),
+            ("\\\\[x](docs/usage.md)", "\\\\[x](usage.md)"),
+            ("\\\\![d](docs/flow.png)", f"\\\\![d]({RAW}/docs/flow.png)"),
+        ]
+        for content, expected in cases:
+            with self.subTest(content=content):
+                self.assertEqual(fix(content, "README.md"), expected)
+
+    def test_keeps_balanced_parentheses_in_targets(self) -> None:
+        cases = [
+            ("[x](docs/flow(v2).md)", f"[x]({BLOB}/docs/flow(v2).md)", "docs/flow(v2).md"),
+            ("![d](docs/flow(v2).png)", f"![d]({RAW}/docs/flow(v2).png)", "docs/flow(v2).png"),
+            ("![d][v2]\n[v2]: images/f(v2).png", f"![d]({RAW}/images/f(v2).png)\n[v2]: {BLOB}/images/f(v2).png", "images/f(v2).png"),
+        ]
+        for content, expected, checked_path in cases:
+            with self.subTest(content=content):
+                with mock.patch.object(docs_fetch_versions, "git_path_exists", return_value=True) as exists:
+                    self.assertEqual(fix(content, "README.md"), expected)
+                # The whole path, not the part before ")", is checked at the tag.
+                self.assertEqual({c.args for c in exists.call_args_list}, {("v1.2.3", checked_path)})
+
+    def test_keeps_titles_and_text_after_targets(self) -> None:
+        cases = [
+            ('[x](docs/usage.md (Usage))', '[x](usage.md (Usage))'),
+            ("[x](docs/usage.md) (see above)", "[x](usage.md) (see above)"),
+        ]
+        for content, expected in cases:
+            with self.subTest(content=content):
+                self.assertEqual(fix(content, "README.md"), expected)
+
     def test_rewrites_angle_wrapped_targets(self) -> None:
         cases = [
             ("[x](<docs/usage.md>)", "[x](<usage.md>)"),
@@ -219,6 +252,11 @@ class LinkRewriteTest(unittest.TestCase):
             ('![d][img]\n[img]: images/flow.png "Flow"', f'![d]({RAW}/docs/images/flow.png "Flow")\n{img_def} "Flow"'),
             # A link sharing the image's definition keeps the blob URL.
             ("![d][img] [view][img]\n[img]: images/flow.png", f"{img} [view][img]\n{img_def}"),
+            # An escaped "!" is literal text before a link; an escaped backslash is not.
+            ("\\![img]\n[img]: images/flow.png", f"\\![img]\n{img_def}"),
+            ("\\\\![d][img]\n[img]: images/flow.png", f"\\\\{img}\n{img_def}"),
+            # Balanced parentheses stay part of the destination.
+            ("![d][v2]\n[v2]: images/flow(v2).png", f"![d]({RAW}/docs/images/flow(v2).png)\n[v2]: {BLOB}/docs/images/flow(v2).png"),
             # Image syntax shown as code, and labels with no definition, are left alone.
             ("`![d][img]`\n[img]: images/flow.png", f"`![d][img]`\n{img_def}"),
             ("```\n![d][img]\n```\n[img]: images/flow.png", f"```\n![d][img]\n```\n{img_def}"),
