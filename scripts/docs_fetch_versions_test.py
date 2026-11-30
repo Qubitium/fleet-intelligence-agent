@@ -208,20 +208,35 @@ class LinkRewriteTest(unittest.TestCase):
                 self.assertEqual(fix(content, "README.md"), expected)
 
     def test_points_reference_images_at_raw_files(self) -> None:
+        img = f"![d]({RAW}/docs/images/flow.png)"
+        img_def = f"[img]: {BLOB}/docs/images/flow.png"
         cases = [
-            ("![d][img]\n\n[img]: images/flow.png", f"![d][img]\n\n[img]: {RAW}/docs/images/flow.png"),
-            ("[img]: images/flow.png\n\n![d][img]", f"[img]: {RAW}/docs/images/flow.png\n\n![d][img]"),
-            ("![img][]\n\n[img]: images/flow.png", f"![img][]\n\n[img]: {RAW}/docs/images/flow.png"),
-            ("![img]\n\n[img]: images/flow.png", f"![img]\n\n[img]: {RAW}/docs/images/flow.png"),
-            ("![d][My  Img]\n\n[my img]: images/flow.png", f"![d][My  Img]\n\n[my img]: {RAW}/docs/images/flow.png"),
-            # Plain reference links and image syntax shown as code keep blob URLs.
-            ("[d][ref]\n\n[ref]: images/flow.png", f"[d][ref]\n\n[ref]: {BLOB}/docs/images/flow.png"),
-            ("`![d][ref]`\n\n[ref]: images/flow.png", f"`![d][ref]`\n\n[ref]: {BLOB}/docs/images/flow.png"),
-            ("```\n![d][ref]\n```\n[ref]: images/flow.png", f"```\n![d][ref]\n```\n[ref]: {BLOB}/docs/images/flow.png"),
+            ("![d][img]\n\n[img]: images/flow.png", f"{img}\n\n{img_def}"),
+            ("[img]: images/flow.png\n\n![d][img]", f"{img_def}\n\n{img}"),
+            ("![img][]\n[img]: images/flow.png", f"![img]({RAW}/docs/images/flow.png)\n{img_def}"),
+            ("![img]\n[img]: images/flow.png", f"![img]({RAW}/docs/images/flow.png)\n{img_def}"),
+            ("![d][My  Img]\n[my img]: images/flow.png", f"![d]({RAW}/docs/images/flow.png)\n[my img]: {BLOB}/docs/images/flow.png"),
+            ('![d][img]\n[img]: images/flow.png "Flow"', f'![d]({RAW}/docs/images/flow.png "Flow")\n{img_def} "Flow"'),
+            # A link sharing the image's definition keeps the blob URL.
+            ("![d][img] [view][img]\n[img]: images/flow.png", f"{img} [view][img]\n{img_def}"),
+            # Image syntax shown as code, and labels with no definition, are left alone.
+            ("`![d][img]`\n[img]: images/flow.png", f"`![d][img]`\n{img_def}"),
+            ("```\n![d][img]\n```\n[img]: images/flow.png", f"```\n![d][img]\n```\n{img_def}"),
+            ("![d][nope]", "![d][nope]"),
         ]
         for content, expected in cases:
             with self.subTest(content=content):
                 self.assertEqual(fix(content, "docs/usage.md"), expected)
+
+    def test_rewrites_images_inside_links(self) -> None:
+        cases = [
+            ("[![CI](docs/ci.svg)](docs/usage.md)", f"[![CI]({RAW}/docs/ci.svg)](usage.md)"),
+            ("[![CI][ci]](docs/usage.md)\n[ci]: docs/ci.svg", f"[![CI]({RAW}/docs/ci.svg)](usage.md)\n[ci]: {BLOB}/docs/ci.svg"),
+            ("[![CI](https://example.com/ci.svg)](docs/usage.md)", "[![CI](https://example.com/ci.svg)](usage.md)"),
+        ]
+        for content, expected in cases:
+            with self.subTest(content=content):
+                self.assertEqual(fix(content, "README.md"), expected)
 
     def test_rewrites_reference_definitions_but_not_footnotes(self) -> None:
         content = "[usage]: docs/usage.md\n[^note]: docs/usage.md"

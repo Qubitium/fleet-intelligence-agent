@@ -52,8 +52,9 @@ INLINE_LINK_RE = re.compile(
     rf"(?P<bang>!?)\[{_TEXT}\]"
     rf'''\({_TARGET}(?P<title>\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\)'''
 )
-# Reference-style image: ![text][label], ![text][], or ![text]. The label
-# selects a reference definition, whose target must then be a raw file URL.
+# Reference-style image: ![text][label], ![text][], or ![text]. Expanded into
+# an inline image so it can get a raw file URL while links sharing the same
+# reference definition keep a blob URL.
 IMAGE_REF_RE = re.compile(rf"!\[{_TEXT}\](?!\()(?:\[(?P<label>[^\[\]]*)\])?")
 # Inline code span: a backtick run closed by the next run of the same length.
 CODE_SPAN_RE = re.compile(r"(?<!`)(?P<ticks>`+)(?!`).*?(?<!`)(?P=ticks)(?!`)")
@@ -63,6 +64,7 @@ FENCE_RE = re.compile(r"^\s*(?P<marker>`{3,}|~{3,})(?P<rest>.*)$")
 # Reference-style link definition: [label]: target. Footnotes ([^x]:) excluded.
 REFERENCE_DEF_RE = re.compile(
     r"^(?P<lead> {0,3}\[(?P<label>[^\]^][^\]]*)\]:\s*)(?P<target><[^<>\n]*>|\S+)"
+    r'''(?P<title>\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?'''
 )
 URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
@@ -180,13 +182,20 @@ def rewrite_links(
     source_path: str,
     staged_pages: dict[str, str],
     tag: str,
-    image_labels: set[str],
+    ref_defs: dict[str, tuple[str, str]],
 ) -> str:
     """
     Rewrite relative link targets in one line, leaving inline code spans alone.
-    `image_labels` holds the normalized reference labels used by images; their
-    definitions get raw file URLs so the images render.
+    `ref_defs` maps normalized reference labels to their original (target,
+    title); reference-style images are expanded into inline images with them.
     """
+
+    def image_ref(m: re.Match[str]) -> str:
+        label = normalize_label(m.group("label") or m.group("text"))
+        if label not in ref_defs or any(start < m.start() < end for start, end in code_spans):
+            return m.group(0)
+        target, title = ref_defs[label]
+        return f'![{m.group("text")}]({target}{title})'
 
     def inline(m: re.Match[str]) -> str:
         if any(start < m.start() < end for start, end in code_spans):
@@ -194,15 +203,17 @@ def rewrite_links(
         new_target = rewrite_link_target(
             m.group("target"), source_path, staged_pages, tag, is_image=bool(m.group("bang"))
         )
-        return f'{m.group("bang")}[{m.group("text")}]({new_target}{m.group("title") or ""})'
+        # The text may hold an image, e.g. a badge: [![CI](docs/ci.svg)](docs/ci.md)
+        new_text = rewrite_links(m.group("text"), source_path, staged_pages, tag, ref_defs)
+        return f'{m.group("bang")}[{new_text}]({new_target}{m.group("title") or ""})'
 
     def reference(m: re.Match[str]) -> str:
-        is_image = normalize_label(m.group("label")) in image_labels
-        return m.group("lead") + rewrite_link_target(
-            m.group("target"), source_path, staged_pages, tag, is_image=is_image
-        )
+        new_target = rewrite_link_target(m.group("target"), source_path, staged_pages, tag)
+        return m.group("lead") + new_target + (m.group("title") or "")
 
     line = REFERENCE_DEF_RE.sub(reference, line)
+    code_spans = [m.span() for m in CODE_SPAN_RE.finditer(line)]
+    line = IMAGE_REF_RE.sub(image_ref, line)
     code_spans = [m.span() for m in CODE_SPAN_RE.finditer(line)]
     return INLINE_LINK_RE.sub(inline, line)
 
@@ -245,15 +256,13 @@ def fix_mdx(content: str, source_path: str, staged_pages: dict[str, str], tag: s
     lines = mark_fenced_code(content)
 
     # Reference definitions can come before or after the images that use
-    # them, so collect image labels from the whole file first.
-    image_labels = set()
+    # them, so collect them from the whole file first. The first definition of
+    # a label wins, as in CommonMark.
+    ref_defs: dict[str, tuple[str, str]] = {}
     for line, in_code_block in lines:
-        if in_code_block:
-            continue
-        code_spans = [m.span() for m in CODE_SPAN_RE.finditer(line)]
-        for m in IMAGE_REF_RE.finditer(line):
-            if not any(start < m.start() < end for start, end in code_spans):
-                image_labels.add(normalize_label(m.group("label") or m.group("text")))
+        m = REFERENCE_DEF_RE.match(line)
+        if not in_code_block and m:
+            ref_defs.setdefault(normalize_label(m.group("label")), (m.group("target"), m.group("title") or ""))
 
     result = []
     for line, in_code_block in lines:
@@ -278,7 +287,7 @@ def fix_mdx(content: str, source_path: str, staged_pages: dict[str, str], tag: s
             line = re.sub(r"<(\d)", r"&lt;\1", line)
             # Pages are flattened and root pages renamed when staged, so
             # relative links written for the repo layout must be rewritten.
-            line = rewrite_links(line, source_path, staged_pages, tag, image_labels)
+            line = rewrite_links(line, source_path, staged_pages, tag, ref_defs)
         result.append(line)
     return "\n".join(result)
 
