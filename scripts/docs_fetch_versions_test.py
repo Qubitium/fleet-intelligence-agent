@@ -139,6 +139,17 @@ class LinkRewriteTest(unittest.TestCase):
             with self.subTest(target=target):
                 self.assertEqual(fix(f"[x]({target})", "README.md"), f"[x]({target})")
 
+    def test_converts_bare_autolinks_only(self) -> None:
+        cases = [
+            ("See <https://example.com/a>.", "See [https://example.com/a](https://example.com/a)."),
+            ("Use `<https://example.com/a>` here.", "Use `<https://example.com/a>` here."),
+            ("[x](<https://example.com/a>)", "[x](<https://example.com/a>)"),
+            ("[u]: <https://example.com/a>", "[u]: <https://example.com/a>"),
+        ]
+        for content, expected in cases:
+            with self.subTest(content=content):
+                self.assertEqual(fix(content, "README.md"), expected)
+
     def test_leaves_code_unchanged(self) -> None:
         cases = {
             "inline code": "Use `[x](docs/usage.md)` here.",
@@ -189,6 +200,8 @@ class LinkRewriteTest(unittest.TestCase):
             ("![d](<docs/flow.png>)", f"![d](<{RAW}/docs/flow.png>)"),
             ("[x](<https://example.com/a.md>)", "[x](<https://example.com/a.md>)"),
             ("[u]: <docs/usage.md>", "[u]: <usage.md>"),
+            ("[u]: <https://example.com/a.md>", "[u]: <https://example.com/a.md>"),
+            ('[u]: <https://example.com/a.md> "A"', '[u]: <https://example.com/a.md> "A"'),
         ]
         for content, expected in cases:
             with self.subTest(content=content):

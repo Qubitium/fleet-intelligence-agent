@@ -259,10 +259,19 @@ def fix_mdx(content: str, source_path: str, staged_pages: dict[str, str], tag: s
     for line, in_code_block in lines:
         if not in_code_block:
             # <https://...> autolinks → [url](url). Not angle-wrapped link
-            # targets like [x](<https://...>), which are already links.
+            # targets like [x](<https://...>) or [x]: <https://...>, which are
+            # already links, and not text shown inside `code`.
+            protected = [m.span() for m in CODE_SPAN_RE.finditer(line)]
+            ref = REFERENCE_DEF_RE.match(line)
+            if ref:
+                protected.append(ref.span("target"))
             line = re.sub(
                 r"(?<!\]\()<(https://[^\s>]+)>",
-                lambda m: f"[{m.group(1)}]({m.group(1)})",
+                lambda m: (
+                    m.group(0)
+                    if any(start <= m.start() < end for start, end in protected)
+                    else f"[{m.group(1)}]({m.group(1)})"
+                ),
                 line,
             )
             # Bare <digit → &lt;digit (e.g. <500MB, <1%)
