@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import posixpath
 import re
 import shutil
 import subprocess
@@ -39,6 +40,17 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).parent.parent
 FERN_DIR = REPO_ROOT / "fern"
 VERSIONS_DIR = FERN_DIR / "versions"
+GITHUB_REPO_URL = "https://github.com/dsx-ai-factory/fleet-intelligence-agent"
+
+# Inline link or image: [text](target) or [text](target "title"). The text may
+# contain one level of nested brackets (e.g. [`a[0]`](x)).
+INLINE_LINK_RE = re.compile(
+    r'(?P<bang>!?)\[(?P<text>(?:[^\[\]]|\[[^\[\]]*\])*)\]'
+    r'\((?P<target>[^)\s]+)(?P<title>\s+"[^"]*")?\)'
+)
+# Reference-style link definition: [label]: target. Footnotes ([^x]:) excluded.
+REFERENCE_DEF_RE = re.compile(r'^(?P<lead> {0,3}\[[^\]^][^\]]*\]:\s*)(?P<target>\S+)')
+URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
 SPDX = (
     "# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES."
@@ -98,8 +110,73 @@ def sort_files(files: list[str]) -> list[str]:
     return ordered + remaining
 
 
-def fix_mdx(content: str) -> str:
-    """Apply MDX safety fixes to markdown content, skipping fenced code blocks."""
+def rewrite_link_target(
+    target: str,
+    source_path: str,
+    staged_pages: dict[str, str],
+    tag: str,
+    is_image: bool = False,
+) -> str:
+    """
+    Rewrite a relative link target for the flattened versioned layout.
+
+    `source_path` is the repo path of the file containing the link (e.g.
+    "README.md" or "docs/usage.md"). `staged_pages` maps repo paths of staged
+    pages to their staged filenames. Links to staged pages become links to the
+    staged filename; links to anything else in the repo become GitHub URLs at
+    `tag`, since those files are not part of the published site.
+    """
+    if target.startswith(("#", "/", "<")) or URL_SCHEME_RE.match(target):
+        return target
+
+    path, sep, fragment = target.partition("#")
+    suffix = sep + fragment
+    resolved = posixpath.normpath(posixpath.join(posixpath.dirname(source_path), path))
+    if resolved == ".." or resolved.startswith("../"):
+        print(
+            f"  WARNING: {source_path}: link target {target!r} is outside the repository",
+            file=sys.stderr,
+        )
+        return target
+
+    if not is_image and resolved in staged_pages:
+        return staged_pages[resolved] + suffix
+
+    if not git_path_exists(tag, resolved):
+        print(
+            f"  WARNING: {source_path}: link target {target!r} does not exist at {tag}",
+            file=sys.stderr,
+        )
+
+    kind = "raw" if is_image else "blob"
+    return f"{GITHUB_REPO_URL}/{kind}/{tag}/{resolved}{suffix}"
+
+
+def rewrite_links(line: str, source_path: str, staged_pages: dict[str, str], tag: str) -> str:
+    """Rewrite relative link targets in one line, leaving inline code spans alone."""
+
+    def inline(m: re.Match[str]) -> str:
+        if any(start < m.start() < end for start, end in code_spans):
+            return m.group(0)  # link syntax shown inside `code`
+        new_target = rewrite_link_target(
+            m.group("target"), source_path, staged_pages, tag, is_image=bool(m.group("bang"))
+        )
+        return f'{m.group("bang")}[{m.group("text")}]({new_target}{m.group("title") or ""})'
+
+    def reference(m: re.Match[str]) -> str:
+        return m.group("lead") + rewrite_link_target(m.group("target"), source_path, staged_pages, tag)
+
+    line = REFERENCE_DEF_RE.sub(reference, line)
+    code_spans = [m.span() for m in re.finditer(r"`[^`]*`", line)]
+    return INLINE_LINK_RE.sub(inline, line)
+
+
+def fix_mdx(content: str, source_path: str, staged_pages: dict[str, str], tag: str) -> str:
+    """
+    Prepare one markdown file for the versioned Fern layout, skipping fenced
+    code blocks: apply MDX safety fixes and rewrite relative links (see
+    rewrite_link_target).
+    """
     lines = content.split("\n")
     in_code_block = False
     result = []
@@ -115,19 +192,9 @@ def fix_mdx(content: str) -> str:
             )
             # Bare <digit → &lt;digit (e.g. <500MB, <1%)
             line = re.sub(r"<(\d)", r"&lt;\1", line)
-            # Cross-directory CONTRIBUTING link
-            line = line.replace(
-                "../CONTRIBUTING.md",
-                "https://github.com/dsx-ai-factory/fleet-intelligence-agent/blob/main/CONTRIBUTING.md",
-            )
-            # Root pages are renamed when staged, so links between them must
-            # use the staged filenames on the published site.
-            for source_name, staged_name in ROOT_PAGES:
-                if source_name != staged_name:
-                    line = line.replace(
-                        f"]({source_name}",
-                        f"]({staged_name}",
-                    )
+            # Pages are flattened and root pages renamed when staged, so
+            # relative links written for the repo layout must be rewritten.
+            line = rewrite_links(line, source_path, staged_pages, tag)
         result.append(line)
     return "\n".join(result)
 
@@ -143,6 +210,16 @@ def get_git_file(tag: str, path: str) -> str | None:
     if result.returncode != 0:
         return None
     return result.stdout
+
+
+def git_path_exists(tag: str, path: str) -> bool:
+    """Return whether `path` (a file or directory) exists at `tag`."""
+    result = subprocess.run(
+        ["git", "cat-file", "-e", f"{tag}:{path}"],
+        capture_output=True,
+        cwd=REPO_ROOT,
+    )
+    return result.returncode == 0
 
 
 def discover_versions(keep: int) -> list[tuple[str, str]]:
@@ -194,24 +271,28 @@ def fetch_version(version_label: str, tag: str) -> list[str]:
     with tarfile.open(fileobj=io.BytesIO(archive_result.stdout)) as tar:
         tar.extractall(content_dir)
 
+    # Collect every page before writing any: rewriting links needs the full
+    # map of repo path -> staged filename for this tag.
+    pages: list[tuple[str, str, str]] = []  # (repo path, staged filename, content)
+
     # git archive preserves the docs/ prefix — flatten it
     docs_subdir = content_dir / "docs"
-    md_files: list[str] = []
     if docs_subdir.is_dir():
-        for src in docs_subdir.iterdir():
-            if src.suffix == ".md":
-                dest = content_dir / src.name
-                dest.write_text(fix_mdx(src.read_text()))
-                md_files.append(src.name)
+        for src in sorted(docs_subdir.iterdir()):
+            if src.is_file() and src.suffix == ".md":
+                pages.append((f"docs/{src.name}", src.name, src.read_text()))
         shutil.rmtree(docs_subdir)
 
     for src_name, dest_name in ROOT_PAGES:
         content = get_git_file(tag, src_name)
         if content is not None:
-            (content_dir / dest_name).write_text(fix_mdx(content))
-            md_files.append(dest_name)
+            pages.append((src_name, dest_name, content))
 
-    return sort_files(md_files)
+    staged_pages = {repo_path: dest for repo_path, dest, _ in pages}
+    for repo_path, dest, content in pages:
+        (content_dir / dest).write_text(fix_mdx(content, repo_path, staged_pages, tag))
+
+    return sort_files([dest for _, dest, _ in pages])
 
 
 def generate_nav_yml(version_label: str, md_files: list[str]) -> str:

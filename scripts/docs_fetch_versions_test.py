@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import importlib.util
 import io
 import subprocess
@@ -70,6 +71,136 @@ class FetchVersionTest(unittest.TestCase):
             self.assertIn("  - page: Release Process\n", navigation)
             self.assertIn("    path: 1.2-content/release.md\n", navigation)
             self.assertIn("    slug: release\n", navigation)
+
+
+BLOB = "https://github.com/dsx-ai-factory/fleet-intelligence-agent/blob/v1.2.3"
+RAW = "https://github.com/dsx-ai-factory/fleet-intelligence-agent/raw/v1.2.3"
+STAGED_PAGES = {
+    "README.md": "overview.md",
+    "RELEASE.md": "release.md",
+    "CONTRIBUTING.md": "contributing.md",
+    "docs/install-deb.md": "install-deb.md",
+    "docs/configuration.md": "configuration.md",
+    "docs/usage.md": "usage.md",
+}
+
+
+def fix(content: str, source_path: str) -> str:
+    return docs_fetch_versions.fix_mdx(content, source_path, STAGED_PAGES, "v1.2.3")
+
+
+class LinkRewriteTest(unittest.TestCase):
+    def setUp(self) -> None:
+        # Every repo path exists at the fake tag except ones named missing*.
+        patcher = mock.patch.object(
+            docs_fetch_versions,
+            "git_path_exists",
+            side_effect=lambda _tag, path: not Path(path).name.startswith("missing"),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_rewrites_relative_links_for_flattened_layout(self) -> None:
+        cases = [
+            # (source file, link target, expected target)
+            ("README.md", "docs/install-deb.md", "install-deb.md"),
+            ("README.md", "./docs/configuration.md#slurm", "configuration.md#slurm"),
+            ("README.md", "CODE_OF_CONDUCT.md", f"{BLOB}/CODE_OF_CONDUCT.md"),
+            ("CONTRIBUTING.md", "RELEASE.md", "release.md"),
+            ("docs/usage.md", "configuration.md#where", "configuration.md#where"),
+            ("docs/usage.md", "../README.md#supported-platforms", "overview.md#supported-platforms"),
+            ("docs/usage.md", "../CONTRIBUTING.md", "contributing.md"),
+            ("docs/usage.md", "missing.md", f"{BLOB}/docs/missing.md"),
+            (
+                "docs/usage.md",
+                "../deployments/helm/chart/README.md#labels",
+                f"{BLOB}/deployments/helm/chart/README.md#labels",
+            ),
+        ]
+        for source, target, expected in cases:
+            with self.subTest(source=source, target=target):
+                self.assertEqual(fix(f"See [x]({target}).", source), f"See [x]({expected}).")
+
+    def test_reports_links_to_paths_missing_at_tag(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            fix("[x](missing.md) [y](configuration.md) [z](../CODE_OF_CONDUCT.md)", "docs/usage.md")
+        self.assertIn("missing.md", stderr.getvalue())
+        self.assertNotIn("configuration.md", stderr.getvalue())
+        self.assertNotIn("CODE_OF_CONDUCT.md", stderr.getvalue())
+
+    def test_leaves_non_relative_targets_unchanged(self) -> None:
+        for target in [
+            "https://example.com/a.md",
+            "mailto:someone@example.com",
+            "#local-anchor",
+            "/fleet-intel/agent/usage",
+        ]:
+            with self.subTest(target=target):
+                self.assertEqual(fix(f"[x]({target})", "README.md"), f"[x]({target})")
+
+    def test_leaves_code_unchanged(self) -> None:
+        content = "Use `[x](docs/usage.md)` here.\n```\n[x](docs/usage.md)\n```\n"
+        self.assertEqual(fix(content, "README.md"), content)
+
+    def test_preserves_link_text_and_title(self) -> None:
+        self.assertEqual(
+            fix('[`a[0]` docs](docs/usage.md "Usage")', "README.md"),
+            '[`a[0]` docs](usage.md "Usage")',
+        )
+
+    def test_points_relative_images_at_raw_files(self) -> None:
+        self.assertEqual(
+            fix("![diagram](images/flow.png)", "docs/usage.md"),
+            f"![diagram]({RAW}/docs/images/flow.png)",
+        )
+
+    def test_rewrites_reference_definitions_but_not_footnotes(self) -> None:
+        content = "[usage]: docs/usage.md\n[^note]: docs/usage.md"
+        self.assertEqual(fix(content, "README.md"), "[usage]: usage.md\n[^note]: docs/usage.md")
+
+
+class StagedHeadDocsTest(unittest.TestCase):
+    """Stage the committed docs at HEAD and check every relative link resolves."""
+
+    def setUp(self) -> None:
+        result = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            capture_output=True,
+            cwd=docs_fetch_versions.REPO_ROOT,
+        )
+        if result.returncode != 0:
+            self.skipTest("not running inside a git checkout")
+
+    def test_relative_links_resolve_to_staged_pages(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(docs_fetch_versions, "VERSIONS_DIR", Path(temp_dir)),
+                contextlib.redirect_stderr(stderr),
+            ):
+                files = docs_fetch_versions.fetch_version("head", "HEAD")
+
+            # Links to repo files outside the site become GitHub URLs, so a
+            # broken one only shows up as a staging warning.
+            self.assertEqual(stderr.getvalue(), "")
+
+            content_dir = Path(temp_dir, "head-content")
+            self.assertIn("overview.md", files)
+            for filename in files:
+                in_code_block = False
+                for lineno, line in enumerate((content_dir / filename).read_text().split("\n"), 1):
+                    if line.lstrip().startswith("```"):
+                        in_code_block = not in_code_block
+                    if in_code_block:
+                        continue
+                    targets = [m.group("target") for m in docs_fetch_versions.INLINE_LINK_RE.finditer(line)]
+                    targets += [m.group("target") for m in docs_fetch_versions.REFERENCE_DEF_RE.finditer(line)]
+                    for target in targets:
+                        if target.startswith(("#", "/")) or docs_fetch_versions.URL_SCHEME_RE.match(target):
+                            continue
+                        with self.subTest(page=filename, line=lineno, target=target):
+                            self.assertIn(target.partition("#")[0], files)
 
 
 if __name__ == "__main__":
