@@ -42,19 +42,28 @@ FERN_DIR = REPO_ROOT / "fern"
 VERSIONS_DIR = FERN_DIR / "versions"
 GITHUB_REPO_URL = "https://github.com/dsx-ai-factory/fleet-intelligence-agent"
 
+# Link target: <angle-wrapped> (may contain spaces) or bare.
+_TARGET = r"(?P<target><[^<>\n]*>|[^)\s<][^)\s]*)"
+# Link or image text; may contain one level of nested brackets (e.g. [`a[0]`](x)).
+_TEXT = r"(?P<text>(?:[^\[\]]|\[[^\[\]]*\])*)"
 # Inline link or image: [text](target) with an optional "title", 'title', or
-# (title). The text may contain one level of nested brackets (e.g. [`a[0]`](x)).
+# (title).
 INLINE_LINK_RE = re.compile(
-    r'(?P<bang>!?)\[(?P<text>(?:[^\[\]]|\[[^\[\]]*\])*)\]'
-    r'''\((?P<target>[^)\s]+)(?P<title>\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\)'''
+    rf"(?P<bang>!?)\[{_TEXT}\]"
+    rf'''\({_TARGET}(?P<title>\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\)'''
 )
+# Reference-style image: ![text][label], ![text][], or ![text]. The label
+# selects a reference definition, whose target must then be a raw file URL.
+IMAGE_REF_RE = re.compile(rf"!\[{_TEXT}\](?!\()(?:\[(?P<label>[^\[\]]*)\])?")
 # Inline code span: a backtick run closed by the next run of the same length.
 CODE_SPAN_RE = re.compile(r"(?<!`)(?P<ticks>`+)(?!`).*?(?<!`)(?P=ticks)(?!`)")
 # Code fence line: 3+ backticks or tildes. Indentation is not limited to 3
 # spaces because fences inside list items are indented further.
 FENCE_RE = re.compile(r"^\s*(?P<marker>`{3,}|~{3,})(?P<rest>.*)$")
 # Reference-style link definition: [label]: target. Footnotes ([^x]:) excluded.
-REFERENCE_DEF_RE = re.compile(r'^(?P<lead> {0,3}\[[^\]^][^\]]*\]:\s*)(?P<target>\S+)')
+REFERENCE_DEF_RE = re.compile(
+    r"^(?P<lead> {0,3}\[(?P<label>[^\]^][^\]]*)\]:\s*)(?P<target><[^<>\n]*>|\S+)"
+)
 URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
 SPDX = (
@@ -131,7 +140,10 @@ def rewrite_link_target(
     staged filename; links to anything else in the repo become GitHub URLs at
     `tag`, since those files are not part of the published site.
     """
-    if target.startswith(("#", "/", "<")) or URL_SCHEME_RE.match(target):
+    if target.startswith("<") and target.endswith(">"):
+        inner = rewrite_link_target(target[1:-1], source_path, staged_pages, tag, is_image)
+        return f"<{inner}>"
+    if target.startswith(("#", "/")) or URL_SCHEME_RE.match(target):
         return target
 
     path, sep, fragment = target.partition("#")
@@ -157,8 +169,24 @@ def rewrite_link_target(
     return f"{GITHUB_REPO_URL}/{kind}/{tag}/{resolved}{suffix}"
 
 
-def rewrite_links(line: str, source_path: str, staged_pages: dict[str, str], tag: str) -> str:
-    """Rewrite relative link targets in one line, leaving inline code spans alone."""
+def normalize_label(label: str) -> str:
+    """Normalize a reference label for matching: labels are case-insensitive and
+    treat runs of whitespace as one space."""
+    return " ".join(label.split()).casefold()
+
+
+def rewrite_links(
+    line: str,
+    source_path: str,
+    staged_pages: dict[str, str],
+    tag: str,
+    image_labels: set[str],
+) -> str:
+    """
+    Rewrite relative link targets in one line, leaving inline code spans alone.
+    `image_labels` holds the normalized reference labels used by images; their
+    definitions get raw file URLs so the images render.
+    """
 
     def inline(m: re.Match[str]) -> str:
         if any(start < m.start() < end for start, end in code_spans):
@@ -169,7 +197,10 @@ def rewrite_links(line: str, source_path: str, staged_pages: dict[str, str], tag
         return f'{m.group("bang")}[{m.group("text")}]({new_target}{m.group("title") or ""})'
 
     def reference(m: re.Match[str]) -> str:
-        return m.group("lead") + rewrite_link_target(m.group("target"), source_path, staged_pages, tag)
+        is_image = normalize_label(m.group("label")) in image_labels
+        return m.group("lead") + rewrite_link_target(
+            m.group("target"), source_path, staged_pages, tag, is_image=is_image
+        )
 
     line = REFERENCE_DEF_RE.sub(reference, line)
     code_spans = [m.span() for m in CODE_SPAN_RE.finditer(line)]
@@ -211,12 +242,26 @@ def fix_mdx(content: str, source_path: str, staged_pages: dict[str, str], tag: s
     code blocks: apply MDX safety fixes and rewrite relative links (see
     rewrite_link_target).
     """
+    lines = mark_fenced_code(content)
+
+    # Reference definitions can come before or after the images that use
+    # them, so collect image labels from the whole file first.
+    image_labels = set()
+    for line, in_code_block in lines:
+        if in_code_block:
+            continue
+        code_spans = [m.span() for m in CODE_SPAN_RE.finditer(line)]
+        for m in IMAGE_REF_RE.finditer(line):
+            if not any(start < m.start() < end for start, end in code_spans):
+                image_labels.add(normalize_label(m.group("label") or m.group("text")))
+
     result = []
-    for line, in_code_block in mark_fenced_code(content):
+    for line, in_code_block in lines:
         if not in_code_block:
-            # <https://...> autolinks → [url](url)
+            # <https://...> autolinks → [url](url). Not angle-wrapped link
+            # targets like [x](<https://...>), which are already links.
             line = re.sub(
-                r"<(https://[^\s>]+)>",
+                r"(?<!\]\()<(https://[^\s>]+)>",
                 lambda m: f"[{m.group(1)}]({m.group(1)})",
                 line,
             )
@@ -224,7 +269,7 @@ def fix_mdx(content: str, source_path: str, staged_pages: dict[str, str], tag: s
             line = re.sub(r"<(\d)", r"&lt;\1", line)
             # Pages are flattened and root pages renamed when staged, so
             # relative links written for the repo layout must be rewritten.
-            line = rewrite_links(line, source_path, staged_pages, tag)
+            line = rewrite_links(line, source_path, staged_pages, tag, image_labels)
         result.append(line)
     return "\n".join(result)
 

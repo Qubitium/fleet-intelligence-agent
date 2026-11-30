@@ -181,6 +181,35 @@ class LinkRewriteTest(unittest.TestCase):
             f"![diagram]({RAW}/docs/images/flow.png)",
         )
 
+    def test_rewrites_angle_wrapped_targets(self) -> None:
+        cases = [
+            ("[x](<docs/usage.md>)", "[x](<usage.md>)"),
+            ('[x](<docs/usage.md#a> "Usage")', '[x](<usage.md#a> "Usage")'),
+            ("[x](<docs/my page.md>)", f"[x](<{BLOB}/docs/my page.md>)"),
+            ("![d](<docs/flow.png>)", f"![d](<{RAW}/docs/flow.png>)"),
+            ("[x](<https://example.com/a.md>)", "[x](<https://example.com/a.md>)"),
+            ("[u]: <docs/usage.md>", "[u]: <usage.md>"),
+        ]
+        for content, expected in cases:
+            with self.subTest(content=content):
+                self.assertEqual(fix(content, "README.md"), expected)
+
+    def test_points_reference_images_at_raw_files(self) -> None:
+        cases = [
+            ("![d][img]\n\n[img]: images/flow.png", f"![d][img]\n\n[img]: {RAW}/docs/images/flow.png"),
+            ("[img]: images/flow.png\n\n![d][img]", f"[img]: {RAW}/docs/images/flow.png\n\n![d][img]"),
+            ("![img][]\n\n[img]: images/flow.png", f"![img][]\n\n[img]: {RAW}/docs/images/flow.png"),
+            ("![img]\n\n[img]: images/flow.png", f"![img]\n\n[img]: {RAW}/docs/images/flow.png"),
+            ("![d][My  Img]\n\n[my img]: images/flow.png", f"![d][My  Img]\n\n[my img]: {RAW}/docs/images/flow.png"),
+            # Plain reference links and image syntax shown as code keep blob URLs.
+            ("[d][ref]\n\n[ref]: images/flow.png", f"[d][ref]\n\n[ref]: {BLOB}/docs/images/flow.png"),
+            ("`![d][ref]`\n\n[ref]: images/flow.png", f"`![d][ref]`\n\n[ref]: {BLOB}/docs/images/flow.png"),
+            ("```\n![d][ref]\n```\n[ref]: images/flow.png", f"```\n![d][ref]\n```\n[ref]: {BLOB}/docs/images/flow.png"),
+        ]
+        for content, expected in cases:
+            with self.subTest(content=content):
+                self.assertEqual(fix(content, "docs/usage.md"), expected)
+
     def test_rewrites_reference_definitions_but_not_footnotes(self) -> None:
         content = "[usage]: docs/usage.md\n[^note]: docs/usage.md"
         self.assertEqual(fix(content, "README.md"), "[usage]: usage.md\n[^note]: docs/usage.md")
@@ -226,6 +255,7 @@ class StagedHeadDocsTest(unittest.TestCase):
                     ]
                     targets += [m.group("target") for m in docs_fetch_versions.REFERENCE_DEF_RE.finditer(line)]
                     for target in targets:
+                        target = target.removeprefix("<").removesuffix(">")
                         if target.startswith(("#", "/")) or docs_fetch_versions.URL_SCHEME_RE.match(target):
                             continue
                         with self.subTest(page=filename, line=lineno, target=target):
